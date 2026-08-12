@@ -158,7 +158,7 @@ def create_app(
         if not config.model:
             raise ValueError("cumulative_token_mode=True requires 'model' to be set in GatewayConfig (path to the served HuggingFace checkpoint).")
         try:
-            from renderers import create_renderer
+            from renderers import config_from_name, create_renderer
             from transformers import AutoTokenizer
         except ImportError as err:
             raise ImportError("cumulative_token_mode requires the 'renderers' and 'transformers' packages. Install them with: pip install renderers transformers") from err
@@ -173,7 +173,9 @@ def create_app(
         # serving from a path, set renderer_family explicitly. Supported families /
         # MODEL_RENDERER_MAP:
         #   https://github.com/PrimeIntellect-ai/renderers/blob/main/renderers/base.py
-        renderer = create_renderer(tokenizer, renderer=config.renderer_family)
+        # renderers >= 0.1.x takes a typed config, not a family kwarg;
+        # config_from_name("auto") returns None -> auto-resolution.
+        renderer = create_renderer(tokenizer, config_from_name(config.renderer_family))
         logger.info(
             "Built %s (family=%r) from %s for cumulative token mode",
             type(renderer).__name__,

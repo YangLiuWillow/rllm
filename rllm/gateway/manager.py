@@ -169,6 +169,13 @@ class GatewayManager:
         self.cumulative_token_mode: bool = gw_cfg.get("cumulative_token_mode", False)
         self.renderer_family: str = gw_cfg.get("renderer_family", "auto")
 
+        # External rollout workers (R-G1, pie-rl-verl-integration.md §4): when
+        # set, ``start()`` registers these URLs as the worker fleet INSTEAD of
+        # the VerlEngine's own vLLM server addresses — the seam that lets an
+        # external OpenAI-compatible server (the pie bridge) serve training
+        # rollouts with verl's trainer untouched. Weight sync is out-of-band.
+        self.external_workers: list[str] = list(gw_cfg.get("external_workers", []) or [])
+
         self.mode = mode
 
         self._process: subprocess.Popen | None = None
@@ -223,10 +230,21 @@ class GatewayManager:
             else:
                 self._start_thread()
 
-            worker_urls = self._ensure_verl_engine_workers(rollout_engine)
-            for url in worker_urls:
-                worker_id = self.client.add_worker(url=url)
-                logger.info("Registered worker %s -> %s", worker_id, url)
+            if self.external_workers:
+                # R-G1: an external fleet (e.g. the pie bridge) replaces the
+                # engine's vLLM replicas as the gateway's workers.
+                for raw_url in self.external_workers:
+                    url = _normalize_worker_url(raw_url)
+                    worker_id = self.client.add_worker(url=url)
+                    logger.info(
+                        "Registered EXTERNAL worker %s -> %s (raw=%s)",
+                        worker_id, url, raw_url,
+                    )
+            else:
+                worker_urls = self._ensure_verl_engine_workers(rollout_engine)
+                for url in worker_urls:
+                    worker_id = self.client.add_worker(url=url)
+                    logger.info("Registered worker %s -> %s", worker_id, url)
         else:
             logger.warning("Unknown engine type %s — no workers registered", engine_cls)
 

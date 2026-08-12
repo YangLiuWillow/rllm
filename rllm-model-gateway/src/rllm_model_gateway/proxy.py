@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -299,6 +300,81 @@ class ReverseProxy:
             originally_requested_logprobs,
         )
 
+    def _parsed_chat_message(
+        self,
+        completion_ids: list[int],
+        tools: list[dict[str, Any]] | None,
+        fallback_text: str,
+        finish_reason: str | None,
+    ) -> tuple[dict[str, Any], str]:
+        """Translate raw completions output into a chat message.
+
+        vLLM's ``--tool-call-parser``/``--reasoning-parser`` only run on the
+        chat endpoint; on the cumulative ``/v1/completions`` path the renderer
+        is the only component that knows the model's tool-call grammar. Without
+        this, tool calls stream to the client as literal text and CLI agents
+        end their session after one contentless turn.
+        """
+        message: dict[str, Any] = {"role": "assistant", "content": fallback_text}
+        if self.renderer is None or not completion_ids:
+            return message, finish_reason or "stop"
+        try:
+            from renderers import ToolCallParseStatus, ToolSpec
+
+            specs = None
+            if tools:
+                specs = [
+                    ToolSpec(
+                        name=t["function"]["name"],
+                        description=t["function"].get("description", ""),
+                        parameters=t["function"].get("parameters") or {},
+                    )
+                    for t in tools
+                    if t.get("type") == "function" and t.get("function", {}).get("name")
+                ]
+            parsed = self.renderer.parse_response(list(completion_ids), tools=specs)
+        except Exception:
+            logger.exception("cumulative turn: renderer.parse_response failed; returning raw text")
+            return message, finish_reason or "stop"
+        message["content"] = parsed.content
+        if parsed.reasoning_content:
+            message["reasoning_content"] = parsed.reasoning_content
+        tool_calls = []
+        for i, tc in enumerate(parsed.tool_calls):
+            if not tc.name or tc.arguments is None:
+                logger.warning(
+                    "cumulative turn: dropping tool call with no usable name/arguments (status=%s, raw=%.80s)",
+                    tc.status,
+                    tc.raw,
+                )
+                continue
+            if tc.status is not ToolCallParseStatus.OK:
+                # e.g. INVALID_JSON on a hallucinated tool with no declared
+                # spec to validate against. vLLM's parser forwards these and
+                # the client rejects them with a proper tool_response the
+                # model can learn from; dropping instead yields a contentless
+                # turn and a client retry (duplicate prompt in the traces).
+                logger.warning(
+                    "cumulative turn: forwarding tool call with parse status=%s (name=%s) — client decides",
+                    tc.status,
+                    tc.name,
+                )
+            args = tc.arguments
+            if not isinstance(args, str):
+                args = json.dumps(args or {})
+            tool_calls.append(
+                {
+                    "index": i,
+                    "id": tc.id or f"call_{uuid.uuid4().hex[:24]}",
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": args},
+                }
+            )
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+            finish_reason = "tool_calls"
+        return message, finish_reason or "stop"
+
     async def _handle_cumulative_non_streaming(
         self,
         request: Request,
@@ -341,11 +417,19 @@ class ReverseProxy:
         acc.ingest_turn(prompt_token_ids, completion_token_ids)
         acc.update_prefix(request_body.get("messages", []))
 
-        # Translate to chat format
+        # Translate to chat format — tool calls / reasoning parsed from the raw
+        # completion by the renderer (see _parsed_chat_message docstring).
         choices = response_body.get("choices") or []
         if choices:
             first_choice = choices[0]
-            first_choice["message"] = {"role": "assistant", "content": first_choice.pop("text", "")}
+            message, finish_reason = self._parsed_chat_message(
+                completion_token_ids,
+                request_body.get("tools"),
+                first_choice.pop("text", ""),
+                first_choice.get("finish_reason"),
+            )
+            first_choice["message"] = message
+            first_choice["finish_reason"] = finish_reason
         response_body["object"] = "chat.completion"
 
         if session_id and response_body:
@@ -422,59 +506,62 @@ class ReverseProxy:
 
         async def event_generator():
             try:
-                first_chunk_sent = False
+                # Buffer the whole completion: tool calls can only be parsed
+                # from the full output (see _parsed_chat_message docstring), and
+                # the agent harness only consumes the final assembled message.
+                # SSE comment lines keep the client's idle timer at bay.
+                finish_reason: str | None = None
+                usage: dict[str, Any] | None = None
                 async for line in resp.aiter_lines():
                     if not line.startswith("data: "):
-                        if line:
-                            yield line + "\n"
                         continue
-
                     data_str = line[6:].strip()
                     if data_str == "[DONE]":
-                        yield "data: [DONE]\n\n"
                         continue
-
                     try:
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
-
                     chunks.append(chunk)
-
-                    # Translate completions chunk → chat chunk
                     choices = chunk.get("choices", [])
-                    chat_chunk: dict[str, Any] = {
-                        "id": chunk.get("id", ""),
-                        "object": "chat.completion.chunk",
-                        "created": chunk.get("created", 0),
-                        "model": chunk.get("model", ""),
-                        "choices": [],
-                    }
-                    if choices:
-                        c = choices[0]
-                        delta: dict[str, Any] = {}
-                        if not first_chunk_sent:
-                            delta["role"] = "assistant"
-                            first_chunk_sent = True
-                        text = c.get("text", "")
-                        if text:
-                            delta["content"] = text
-                        chat_chunk["choices"] = [
-                            {
-                                "index": 0,
-                                "delta": delta,
-                                "finish_reason": c.get("finish_reason"),
-                            }
-                        ]
-                    elif not chunk.get("usage"):
-                        # Empty chunk with no usage either — nothing to forward
-                        continue
-
+                    if choices and choices[0].get("finish_reason"):
+                        finish_reason = choices[0]["finish_reason"]
                     if chunk.get("usage"):
-                        chat_chunk["usage"] = chunk["usage"]
+                        usage = chunk["usage"]
+                    if len(chunks) % 25 == 0:
+                        yield ": buffering\n\n"
 
-                    sanitized = strip_vllm_fields(chat_chunk) if self.strip_vllm else chat_chunk
-                    yield f"data: {json.dumps(sanitized)}\n\n"
+                completion_ids: list[int] = []
+                text_parts: list[str] = []
+                for chunk in chunks:
+                    choices = chunk.get("choices", [])
+                    if choices:
+                        completion_ids.extend(choices[0].get("token_ids") or [])
+                        text_parts.append(choices[0].get("text", "") or "")
+                message, finish_reason = self._parsed_chat_message(
+                    completion_ids,
+                    request_body.get("tools"),
+                    "".join(text_parts),
+                    finish_reason,
+                )
+
+                base = chunks[-1] if chunks else {}
+                head = {
+                    "id": base.get("id", ""),
+                    "object": "chat.completion.chunk",
+                    "created": base.get("created", 0),
+                    "model": base.get("model", ""),
+                }
+                delta_chunk = {**head, "choices": [{"index": 0, "delta": message, "finish_reason": None}]}
+                sanitized = strip_vllm_fields(delta_chunk) if self.strip_vllm else delta_chunk
+                yield f"data: {json.dumps(sanitized)}\n\n"
+
+                final_chunk = {**head, "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}
+                if usage:
+                    final_chunk["usage"] = usage
+                sanitized = strip_vllm_fields(final_chunk) if self.strip_vllm else final_chunk
+                yield f"data: {json.dumps(sanitized)}\n\n"
+                yield "data: [DONE]\n\n"
 
             finally:
                 await upstream.__aexit__(None, None, None)

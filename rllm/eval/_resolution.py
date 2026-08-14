@@ -344,6 +344,11 @@ def _setup_task_environment(task: Task, sandbox: Sandbox) -> None:
 
     if workdir:
         _safe_exec(sandbox, f"mkdir -p {workdir}", timeout=30)
+        # Backends that emulate a Dockerfile WORKDIR rather than inheriting one
+        # need telling, or the agent and the verifier run in different
+        # directories and every "in the current directory" task fails silently.
+        if hasattr(sandbox, "set_default_cwd"):
+            sandbox.set_default_cwd(workdir)
 
     files_dir = env_root / "files"
     if files_dir.is_dir():

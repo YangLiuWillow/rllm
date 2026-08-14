@@ -50,6 +50,15 @@ class LocalSandbox:
         # creates it, so `cd /app` fails even once it is translated.
         for root in _IMPLICIT_ROOTS:
             os.makedirs(self._translate_path(root), exist_ok=True)
+        # Where commands run. A Docker backend gets this from the image's
+        # WORKDIR, so the agent and the verifier both land in /app and a task
+        # phrased as "the current directory" means one place. Here the default
+        # was the sandbox ROOT while the evaluator ran its script under `cd
+        # /app` — so the agent's relative writes went to <root>/ and the
+        # verifier looked in <root>/app, and every such task was unsolvable by
+        # construction. Nothing said so: the agent worked, the verifier ran, the
+        # reward was 0.
+        self._cwd = self._translate_path(_IMPLICIT_ROOTS[0])
         logger.info("LocalSandbox %s created at %s", name, self._workdir)
 
     def exec(self, command: str, timeout: float | None = None, user: str | None = None) -> str:  # noqa: ARG002
@@ -63,7 +72,7 @@ class LocalSandbox:
         result = subprocess.run(
             translated_cmd,
             shell=True,
-            cwd=self._workdir,
+            cwd=self._cwd,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -123,6 +132,18 @@ class LocalSandbox:
         if os.path.exists(self._workdir):
             shutil.rmtree(self._workdir, ignore_errors=True)
         logger.info("LocalSandbox %s closed", self.name)
+
+    def set_default_cwd(self, remote_path: str) -> None:
+        """Run subsequent commands in ``remote_path`` (the task's workdir).
+
+        The local equivalent of a Dockerfile WORKDIR. Called by task setup when
+        the task declares one, so the agent and the verifier agree on what "the
+        current directory" is.
+        """
+        target = self._translate_path(remote_path)
+        os.makedirs(target, exist_ok=True)
+        self._remember(remote_path)
+        self._cwd = target
 
     def _remember(self, remote_path: str) -> None:
         """Record an absolute upload target so commands naming it get rewritten."""

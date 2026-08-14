@@ -176,9 +176,15 @@ class QwenCodeHarness(BaseCliHarness):
         # already so per-call approval gates add nothing).
         #
         # Launch profile (audit §6):
-        #   --bare        pins the tool list to the 4 core tools — no
-        #                 tool_search/MCP mid-session tool growth (H14) and
-        #                 no subagent/web_fetch side-conversations (H9)
+        #   --bare        OFF by default since 2026-08-14. It pins the tool
+        #                 list (H14/H9), but in qwen-code 0.21.6 it also makes
+        #                 write_file require approval — which never arrives in
+        #                 headless mode. The model calls the tool, the tool
+        #                 silently never runs, and the model then reports
+        #                 success, so every file-producing task scores 0 and
+        #                 looks like a model too weak to do it. Set
+        #                 RLLM_QWEN_BARE=1 to restore the pinned tool list once
+        #                 an upstream version stops gating on it.
         #   --safe-mode   no auto-memory tail in the system prompt (H13)
         #   --auth-type openai   never sniff DashScope off the base URL
         #   --max-session-turns/--max-wall-time/--max-tool-calls  bounded
@@ -189,10 +195,11 @@ class QwenCodeHarness(BaseCliHarness):
         # never-closing stdin — same lesson learned in opencode.py.
         _, model_id, _ = self.ensure_provider_prefix(config.model)
         openai_logging = "--openai-logging " if os.environ.get("RLLM_QWEN_OPENAI_LOGGING") else ""
+        bare = "--bare " if os.environ.get("RLLM_QWEN_BARE") else ""
         return (
             f"{self._cd_prefix(task)}"
             f". $HOME/.nvm/nvm.sh 2>/dev/null; "
-            f"qwen --yolo --bare --safe-mode --auth-type openai "
+            f"qwen --yolo {bare}--safe-mode --auth-type openai "
             f"--max-session-turns 60 --max-wall-time 30m --max-tool-calls 400 "
             f"--chat-recording false {openai_logging}"
             f"--model {shlex.quote(model_id)} "

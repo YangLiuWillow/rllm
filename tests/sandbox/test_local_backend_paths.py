@@ -125,9 +125,29 @@ echo FAIL; exit 1
         assert self._score(tmp_path, solved=False) == 0.0
 
 
+class TestWorkdirAgreement:
+    """The agent and the verifier must agree on "the current directory".
+
+    They did not: commands ran in the sandbox ROOT while the evaluator runs its
+    verifier under `cd /app`, so an agent's relative write landed somewhere the
+    verifier never looked, and every such task scored 0.0 with no symptom.
+    """
+
+    def test_default_cwd_is_app(self, sandbox):
+        assert sandbox.exec("pwd").strip() == os.path.realpath(sandbox._translate_path("/app"))
+
+    def test_relative_write_is_visible_to_the_verifier(self, sandbox):
+        sandbox.exec("echo 42 > answer.txt")          # what the agent does
+        assert sandbox.exec("cd /app && cat answer.txt").strip() == "42"   # what the verifier does
+
+    def test_set_default_cwd_follows_a_declared_workdir(self, sandbox):
+        sandbox.set_default_cwd("/testbed")
+        assert sandbox.exec("pwd").strip() == os.path.realpath(sandbox._translate_path("/testbed"))
+        sandbox.exec("echo hi > note.txt")
+        assert sandbox.exec("cat /testbed/note.txt").strip() == "hi"
+
+
 class TestExec:
-    def test_runs_in_the_workdir(self, sandbox):
-        assert sandbox.exec("pwd").strip() == os.path.realpath(sandbox._workdir)
 
     def test_nonzero_exit_still_raises(self, sandbox):
         import subprocess

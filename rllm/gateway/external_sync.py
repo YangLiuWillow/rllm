@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -152,23 +153,36 @@ class ExternalWeightSync:
             "RLLM_WEIGHT_VERSION": str(weight_version),
             "RLLM_EXTERNAL_WORKERS": ",".join(self.worker_urls),
         }
-        # Run verbatim: the checkpoint and version travel in the environment,
-        # not in argv. Appending them would corrupt any command that takes
-        # arguments of its own or pipes into anything.
-        proc = await asyncio.create_subprocess_shell(
-            self.command,
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
+        # Capture through a FILE, not a pipe. The sync command's whole job is to
+        # restart a fleet, so it leaves daemons running — and a daemon inherits
+        # the pipe and holds it open forever. `communicate()` waits for EOF as
+        # well as exit, so it blocks until the timeout even though the script
+        # finished in a minute: the first live run imported the new weights and
+        # restarted the stack, then sat there for the full 1800s and failed. Wait
+        # on the exit status alone and read the file afterwards.
+        with tempfile.NamedTemporaryFile(prefix="rllm-weight-sync-", suffix=".log", delete=False) as handle:
+            log_path = Path(handle.name)
         try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=self.timeout_s)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            raise ExternalWeightSyncError(f"sync command timed out after {self.timeout_s:.0f}s: {self.command}") from None
-
-        output = (stdout or b"").decode(errors="replace").strip()
+            # Run verbatim: the checkpoint and version travel in the environment,
+            # not in argv. Appending them would corrupt any command that takes
+            # arguments of its own or pipes into anything.
+            proc = await asyncio.create_subprocess_shell(
+                f"{{ {self.command} ; }} > {log_path} 2>&1",
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=self.timeout_s)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                tail = log_path.read_text(errors="replace").strip()
+                raise ExternalWeightSyncError(
+                    f"sync command timed out after {self.timeout_s:.0f}s: {self.command}\n--- output ---\n{tail or '<no output>'}"
+                ) from None
+            output = log_path.read_text(errors="replace").strip()
+        finally:
+            log_path.unlink(missing_ok=True)
         if output:
             # Never truncated: a bootstrap that hides the real error behind a
             # tail costs a whole rerun to rediscover.

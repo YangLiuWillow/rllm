@@ -174,7 +174,12 @@ class ExternalWeightSync:
             # tail costs a whole rerun to rediscover.
             logger.info("[ExternalWeightSync] command output:\n%s", output)
         if proc.returncode != 0:
-            raise ExternalWeightSyncError(f"sync command exited {proc.returncode}: {self.command}")
+            # The output goes in the *exception*, not just the log. A failure
+            # here aborts training, and whoever reads that traceback may have no
+            # INFO-level logging configured — leaving them with an exit code and
+            # no cause, which is exactly how a rerun gets wasted.
+            logger.error("[ExternalWeightSync] sync command FAILED (exit %d):\n%s", proc.returncode, output or "<no output>")
+            raise ExternalWeightSyncError(f"sync command exited {proc.returncode}: {self.command}\n--- output ---\n{output or '<no output>'}")
 
     async def _await_healthy(self) -> None:
         """Poll every worker's /health until it answers, or give up."""

@@ -70,7 +70,14 @@ def _find_hf_export(checkpoint_dir: str, global_step: int) -> Path | None:
     versions, and a wrong path here would be indistinguishable from "the
     trainer has not finished writing yet".
     """
-    step_dir = Path(checkpoint_dir) / f"global_step_{global_step}" / "actor"
+    # Absolute, always. verl's ``default_local_dir`` is relative by default
+    # ("checkpoints/<project>/<experiment>"), and this path is handed to another
+    # process that resolves it against something else: pie's loader joined the
+    # shard names in the index onto the source path and produced
+    # ".../huggingface/checkpoints/.../huggingface/model-00001-of-...".
+    # It failed loudly here; a relative path that happens to resolve somewhere
+    # would be worse.
+    step_dir = (Path(checkpoint_dir) / f"global_step_{global_step}" / "actor").resolve()
     if not step_dir.is_dir():
         return None
     candidates = [step_dir / "huggingface", *sorted(step_dir.glob("*/huggingface"))]
@@ -78,7 +85,7 @@ def _find_hf_export(checkpoint_dir: str, global_step: int) -> Path | None:
         # config.json alone is what verl writes for a config-only export; the
         # weights are what pie needs, so require them.
         if candidate.is_dir() and (any(candidate.glob("*.safetensors")) or any(candidate.glob("*.bin"))):
-            return candidate
+            return candidate.resolve()
     return None
 
 

@@ -95,6 +95,14 @@ class TestExportDiscovery:
         _write_export(tmp_path, 3)
         assert _find_hf_export(str(tmp_path), 4) is None
 
+    def test_export_path_is_absolute(self, tmp_path, monkeypatch):
+        """verl's default_local_dir is relative, and this path crosses a process
+        boundary — the consumer resolves it against its own notion of cwd."""
+        _write_export(tmp_path, 3)
+        monkeypatch.chdir(tmp_path)
+        found = _find_hf_export(".", 3)
+        assert found is not None and found.is_absolute(), found
+
 
 class TestConfigValidation:
     def test_command_is_required(self, tmp_path):

@@ -64,9 +64,17 @@ class ShellScriptEvaluator:
 
         v_user = self.verifier_user
 
-        # Prepare reward directories
+        # Prepare reward directories, and clear any reward file left behind.
+        # The drop paths are fixed and outside the sandbox's own tree on some
+        # backends, so a verifier that fails to run at all would otherwise be
+        # scored from the PREVIOUS episode's reward — silently, and in whichever
+        # direction that episode happened to go.
+        # Sequenced with ``;``, not ``&&``: /logs is not creatable on every
+        # backend, and chaining would let that skip the clear of a drop path
+        # that IS writable.
+        stale = " ".join(f"rm -f {p}" for p in _REWARD_PATHS)
         try:
-            self.sandbox.exec("mkdir -p /tmp/rllm /logs/verifier", timeout=10, user=v_user)
+            self.sandbox.exec(f"mkdir -p /tmp/rllm; mkdir -p /logs/verifier; {stale}; true", timeout=10, user=v_user)
         except Exception:
             pass
 

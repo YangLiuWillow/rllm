@@ -173,8 +173,15 @@ class GatewayManager:
         # set, ``start()`` registers these URLs as the worker fleet INSTEAD of
         # the VerlEngine's own vLLM server addresses — the seam that lets an
         # external OpenAI-compatible server (the pie bridge) serve training
-        # rollouts with verl's trainer untouched. Weight sync is out-of-band.
+        # rollouts with verl's trainer untouched. Weight sync is out-of-band —
+        # see ``external_weight_sync`` below, which is what makes it happen.
         self.external_workers: list[str] = list(gw_cfg.get("external_workers", []) or [])
+
+        # R-G2: how the external fleet is moved onto freshly-trained weights.
+        # Only meaningful alongside external_workers — verl syncs its own vLLM
+        # replicas and knows nothing about anyone else's.
+        self._external_weight_sync_cfg = gw_cfg.get("external_weight_sync", None)
+        self._external_weight_sync: Any = None  # built lazily; needs trainer.default_local_dir
 
         self.mode = mode
 
@@ -349,6 +356,28 @@ class GatewayManager:
 
     async def aset_weight_version(self, weight_version: int) -> None:
         await self.async_client.set_weight_version(weight_version)
+
+    @property
+    def has_external_weight_sync(self) -> bool:
+        return bool(self.external_workers) and self._external_weight_sync_cfg is not None
+
+    async def async_external_weight_sync(self, global_step: int, weight_version: int, checkpoint_dir: str | None = None) -> None:
+        """R-G2: move the external fleet onto the weights just written.
+
+        No-op unless both ``external_workers`` and ``external_weight_sync`` are
+        configured. Returns once the fleet answers on the new weights.
+        """
+        if not self.has_external_weight_sync:
+            return
+        if self._external_weight_sync is None:
+            from rllm.gateway.external_sync import ExternalWeightSync
+
+            self._external_weight_sync = ExternalWeightSync(
+                self._external_weight_sync_cfg,
+                self.external_workers,
+                checkpoint_dir,
+            )
+        await self._external_weight_sync.sync(global_step, weight_version)
 
     # -- Worker setup --------------------------------------------------------
 

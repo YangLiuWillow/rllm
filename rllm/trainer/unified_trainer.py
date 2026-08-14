@@ -458,6 +458,10 @@ class UnifiedTrainer:
                     with simple_timer("step", trainer_state.timing_dict):
                         await self._train_batch_async(batch, trainer_state)
                     await self.backend.on_batch_end(trainer_state)
+                    is_last_step = (use_total_batches and trainer_state.global_step >= self.rllm_config.trainer.total_batches) or (
+                        trainer_state.total_steps > 0 and trainer_state.global_step >= trainer_state.total_steps
+                    )
+                    await self._advance_weight_version(trainer_state, skip_fleet_sync=is_last_step)
 
                     print_metrics_table(trainer_state.metrics, trainer_state.global_step)
                     self.logger.log(
@@ -488,6 +492,42 @@ class UnifiedTrainer:
         # final validation after training (queue already shut down + detached above)
         if self.rllm_config.trainer.test_freq > 0:
             await self._validate_async(trainer_state)
+
+    async def _advance_weight_version(self, trainer_state: TrainerState, skip_fleet_sync: bool = False) -> None:
+        """R-G2/R-G3: the on-policy counterpart of ``_perform_weight_sync``.
+
+        ``on_batch_end`` has just updated the policy, so from here on the
+        rollout fleet is one version newer. The fully-async loop does this in
+        ``_perform_weight_sync``; the on-policy loop never did, which left every
+        trace stamped ``weight_version=0`` and hid staleness from every metric
+        derived from it.
+
+        For an external fleet (R-G1) the new weights also have to physically
+        reach it — ``async_external_weight_sync`` does that and blocks until the
+        fleet answers again, so the next batch's rollouts are genuinely
+        on-policy. It is a no-op for colocated vLLM, which verl syncs itself.
+
+        ``skip_fleet_sync`` is set on the final step: nothing will roll out
+        against those weights, and a restart there can only turn a finished run
+        into a failed one.
+        """
+        trainer_state.weight_version += 1
+
+        gateway = getattr(self, "_gateway", None)
+        if gateway is not None and not skip_fleet_sync and getattr(gateway, "has_external_weight_sync", False):
+            with simple_timer("external_weight_sync", trainer_state.timing_dict):
+                await gateway.async_external_weight_sync(
+                    trainer_state.global_step,
+                    trainer_state.weight_version,
+                    checkpoint_dir=self.config.get("trainer", {}).get("default_local_dir", None),
+                )
+
+        rollout_engine = getattr(self.backend, "rollout_engine", None)
+        if rollout_engine is not None:
+            rollout_engine.weight_version = trainer_state.weight_version
+        if gateway is not None:
+            await gateway.aset_weight_version(trainer_state.weight_version)
+        trainer_state.metrics["training/weight_version"] = trainer_state.weight_version
 
     def _start_train_warm_queue(self, train_dataloader, trainer_state, total_epochs, use_total_batches, hooks):
         """Prefetch upcoming sandboxes ahead of rollout, mirroring eval's warm pool.
